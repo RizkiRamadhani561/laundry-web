@@ -24,7 +24,7 @@ Nama, alamat, dan nomor kontak cabang awal diisi berdasarkan listing direktori p
 - **Identitas cabang:** pengaturan nama, alamat, nomor telepon, dan footer nota per cabang.
 
 ## Menjalankan secara lokal
-1. Gunakan Node.js 20.6 atau lebih baru.
+1. Gunakan Node.js 22 atau lebih baru (disarankan Node.js LTS yang masih didukung).
 2. \`git clone https://github.com/RizkiRamadhani561/laundry-web.git\`
 3. \`cd laundry-web && npm install\`
 4. Salin \`.env.example\` menjadi \`.env\`, kemudian isi \`SEED_ADMIN_PASSWORD\` dengan kata sandi kuat.
