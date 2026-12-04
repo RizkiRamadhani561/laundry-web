@@ -1,15 +1,23 @@
 <!doctype html>
 <html lang="id">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#123b32"><meta name="description" content="Sistem POS dan manajemen operasional D'Bewok Laundry"><title>D'Bewok Laundry · POS</title><link rel="stylesheet" href="/styles.css"></head>
+<head>
+ <meta charset="utf-8">
+ <meta name="viewport" content="width=device-width,initial-scale=1">
+ <meta name="theme-color" content="#123b32">
+ <meta name="description" content="Sistem POS dan manajemen operasional D'Bewok Laundry untuk tiga cabang">
+ <title>D'Bewok Laundry · POS</title>
+ <link rel="stylesheet" href="/styles.css">
+ <link rel="stylesheet" href="/branch.css">
+</head>
 <body>
 <div id="login" class="login-screen">
- <section class="login-brand"><div class="brand"><span class="brand-symbol">✦</span><span>D'BEWOK <b>LAUNDRY</b></span></div><div class="login-pitch"><small>LAUNDRY MANAGEMENT SYSTEM</small><h1>Operasional lebih rapi.<br>Pelayanan lebih pasti.</h1><p>Kelola pesanan, proses pencucian, pembayaran, dan laporan usaha dari satu tempat.</p><div class="features"><span>✓ Transaksi terintegrasi</span><span>✓ Pantau status pesanan</span><span>✓ Laporan operasional</span></div></div><small class="brand-foot">Sistem administrasi dan operasional</small></section>
- <section class="login-form-wrap"><form id="loginForm" class="login-form"><div class="brand mobile-brand"><span class="brand-symbol">✦</span><span>D'BEWOK <b>LAUNDRY</b></span></div><small class="eyebrow">SELAMAT DATANG KEMBALI</small><h2>Masuk ke sistem</h2><p class="muted">Gunakan akun operasional yang telah terdaftar.</p><label>Email<input id="loginEmail" type="email" value="admin@dbewok.local" required autocomplete="username"></label><label>Kata sandi<input id="loginPassword" type="password" value="GantiPassword123!" required autocomplete="current-password"></label><div id="loginError" class="error-message"></div><button class="btn primary full" type="submit">Masuk ke dashboard <span>↗</span></button><p class="login-secure">▣ Akses hanya untuk pengguna terdaftar.</p></form><small class="login-copy">© D'Bewok Laundry · Sistem Administrasi</small></section>
+ <section class="login-brand"><div class="brand"><span class="brand-symbol">✦</span><span>D'BEWOK <b>LAUNDRY</b></span></div><div class="login-pitch"><small>LAUNDRY MANAGEMENT SYSTEM</small><h1>Operasional lebih rapi.<br>Pelayanan lebih pasti.</h1><p>Kelola pesanan, proses pencucian, pembayaran, dan laporan tiga cabang dari satu sistem terintegrasi.</p><div class="features"><span>✓ Transaksi terintegrasi</span><span>✓ Pantau status pesanan</span><span>✓ Laporan lintas cabang</span></div></div><small class="brand-foot">Sistem administrasi dan operasional</small></section>
+ <section class="login-form-wrap"><form id="loginForm" class="login-form"><div class="brand mobile-brand"><span class="brand-symbol">✦</span><span>D'BEWOK <b>LAUNDRY</b></span></div><small class="eyebrow">SELAMAT DATANG KEMBALI</small><h2>Masuk ke sistem</h2><p class="muted">Gunakan akun operasional yang telah terdaftar.</p><label>Email<input id="loginEmail" type="email" value="admin@dbewok.local" required autocomplete="username"></label><label>Kata sandi<input id="loginPassword" type="password" value="" required autocomplete="current-password"></label><div id="loginError" class="error-message"></div><button class="btn primary full" type="submit">Masuk ke dashboard <span>↗</span></button><p class="login-secure">▣ Akses hanya untuk pengguna terdaftar.</p></form><small class="login-copy">© D'Bewok Laundry · Sistem Administrasi</small></section>
 </div>
 <div id="app" class="app-shell" hidden>
  <aside class="sidebar" id="sidebar">
   <div class="brand side-brand"><span class="brand-symbol">✦</span><span>D'BEWOK <b>LAUNDRY</b><small>OPERATIONS SYSTEM</small></span></div>
-  <div class="workspace"><i></i><span><b id="storeName">D'Bewok Laundry</b><small>Workspace operasional</small></span>⌄</div>
+  <div class="workspace"><i></i><span><b id="storeName">D'Bewok Laundry</b><small id="branchCaption">Cabang aktif</small></span><select id="branchSwitcher" aria-label="Pilih cabang" hidden></select></div>
   <nav id="nav">
    <small>UTAMA</small><button data-page="dashboard" class="active">▦ <span>Ringkasan</span></button><button data-page="pos">＋ <span>Transaksi POS</span></button><button data-page="orders">▤ <span>Pesanan</span></button>
    <small>DATA</small><button data-page="customers">♙ <span>Pelanggan</span></button><button data-page="services">◇ <span>Layanan & Tarif</span></button>
@@ -21,9 +29,11 @@
  <main class="main">
   <header class="topbar"><button id="menuToggle" class="menu-toggle">☰</button><div class="crumb">D'Bewok Laundry <span>/</span> <b id="crumb">Ringkasan</b></div><div class="top-right"><div class="date-chip" id="today"></div><div class="top-user"><div class="avatar" id="topInitial">RR</div><span id="topName">Admin</span></div></div></header>
   <section id="view" class="view"></section>
-  <footer>© <span id="year"></span> D'Bewok Laundry <span>Sistem Administrasi & Operasional · v1.0</span></footer>
+  <footer>© <span id="year"></span> D'Bewok Laundry <span>Sistem Administrasi & Operasional · Multi Cabang</span></footer>
  </main>
 </div>
 <div id="modalRoot"></div><div id="toast" class="toast"></div>
 <script src="/app.js" defer></script>
-</body></html>
+<script src="/branch.js" defer></script>
+</body>
+</html>
