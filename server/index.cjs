@@ -72,6 +72,11 @@ async function initDb() {
   await ensureColumn('orders', 'pickup_policy_version', 'TEXT');
   await ensureColumn('orders', 'pickup_policy_accepted_at', 'TEXT');
   await ensureColumn('orders', 'storage_fee_amount', 'INTEGER NOT NULL DEFAULT 0');
+  await ensureColumn('orders', 'pickup_policy_grace_days', 'INTEGER');
+  await ensureColumn('orders', 'pickup_policy_fee_enabled', 'INTEGER NOT NULL DEFAULT 0');
+  await ensureColumn('orders', 'pickup_policy_fee_daily', 'INTEGER NOT NULL DEFAULT 0');
+  await ensureColumn('orders', 'pickup_policy_fee_max', 'INTEGER NOT NULL DEFAULT 0');
+  await ensureColumn('orders', 'pickup_policy_terms', 'TEXT');
   await run('UPDATE services SET branch_id=1 WHERE branch_id IS NULL');
   await run('UPDATE orders SET branch_id=1 WHERE branch_id IS NULL');
   await run('UPDATE inventory_items SET branch_id=1 WHERE branch_id IS NULL');
@@ -142,7 +147,13 @@ async function resolveBranch(req, allowAll = false) {
 }
 
 
-function normalizeWhatsAppNumber(value) { return String(value || '').replace(/\D/g, ''); }
+function normalizeWhatsAppNumber(value) {
+  let digits = String(value || '').replace(/\D/g, '');
+  if (digits.startsWith('00')) digits = digits.slice(2);
+  if (digits.startsWith('0')) digits = '62' + digits.slice(1);
+  else if (digits.startsWith('8')) digits = '62' + digits;
+  return digits;
+}
 function whatsappConfig() {
   return { version: process.env.WHATSAPP_GRAPH_API_VERSION, phoneNumberId: process.env.WHATSAPP_PHONE_NUMBER_ID, token: process.env.WHATSAPP_ACCESS_TOKEN, language: process.env.WHATSAPP_TEMPLATE_LANGUAGE || 'id' };
 }
@@ -369,9 +380,9 @@ app.get('/api/orders/:id', auth, asyncRoute(async (req, res) => {
   const days_since_ready = order.ready_at ? Math.max(0, Math.floor((Date.now() - new Date(order.ready_at).getTime()) / 86400000)) : null;
   const settings = await all('SELECT key,value FROM branch_settings WHERE branch_id=? AND key IN (?,?,?,?)', [order.branch_id, 'pickup_grace_days', 'storage_fee_enabled', 'storage_fee_daily', 'storage_fee_max']);
   const config = Object.fromEntries(settings.map(item => [item.key, item.value]));
-  const grace = Math.max(1, Number(config.pickup_grace_days || 30));
-  const suggested_storage_fee = order.pickup_policy_accepted && config.storage_fee_enabled === '1' && days_since_ready > grace
-    ? Math.min(money(config.storage_fee_max), money(config.storage_fee_daily) * (days_since_ready - grace))
+  const grace = Math.max(1, Number(order.pickup_policy_accepted ? order.pickup_policy_grace_days : config.pickup_grace_days || 30));
+  const suggested_storage_fee = order.pickup_policy_accepted && order.pickup_policy_fee_enabled === 1 && days_since_ready > grace
+    ? Math.min(money(order.pickup_policy_fee_max), money(order.pickup_policy_fee_daily) * (days_since_ready - grace))
     : 0;
   res.json({ ...order, items, payments, history, days_since_ready, grace_days: grace, suggested_storage_fee });
 }));
@@ -401,12 +412,21 @@ app.post('/api/orders', auth, asyncRoute(async (req, res) => {
   const paid = Math.min(total, money(req.body.initial_payment));
   const received = now();
   const number = orderNo(branch.code);
-  const settingsVersion = await get("SELECT value FROM branch_settings WHERE branch_id=? AND key='pickup_policy_version'", [branchId]);
+  const policyRows = await all('SELECT key,value FROM branch_settings WHERE branch_id=? AND key IN (?,?,?,?)', [branchId, 'pickup_policy_version', 'pickup_grace_days', 'storage_fee_enabled', 'storage_fee_daily']);
+  const policyConfig = Object.fromEntries(policyRows.map(item => [item.key, item.value]));
+  const policySettings = await get("SELECT value FROM branch_settings WHERE branch_id=? AND key='storage_fee_max'", [branchId]);
   const policyAccepted = req.body.pickup_policy_accepted === true || req.body.pickup_policy_accepted === 1 || req.body.pickup_policy_accepted === '1';
-  const policyVersion = policyAccepted ? (settingsVersion?.value || '2026-12-v1') : null;
+  const policyVersion = policyAccepted ? (policyConfig.pickup_policy_version || '2026-12-v1') : null;
+  const policyGraceDays = Math.max(1, Number(policyConfig.pickup_grace_days || 30));
+  const policyFeeEnabled = policyConfig.storage_fee_enabled === '1' ? 1 : 0;
+  const policyFeeDaily = money(policyConfig.storage_fee_daily || 0);
+  const policyFeeMax = money(policySettings?.value || 0);
+  const policyTerms = policyAccepted
+    ? 'Masa tenggang ' + policyGraceDays + ' hari sejak status Siap Diambil; biaya penyimpanan ' + (policyFeeEnabled ? money(policyFeeDaily) + ' per hari, maksimum ' + money(policyFeeMax) : 'nonaktif') + '; barang tidak otomatis dialihkan kepemilikannya.'
+    : null;
   await run('BEGIN IMMEDIATE');
   try {
-    const result = await run('INSERT INTO orders(branch_id,order_number,customer_id,received_at,due_at,status,subtotal,discount,total,paid_amount,notes,created_by,pickup_policy_accepted,pickup_policy_version,pickup_policy_accepted_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', [branchId, number, customerId, received, req.body.due_at ? new Date(req.body.due_at).toISOString() : null, 'diterima', subtotal, discount, total, paid, req.body.notes || '', req.user.id, policyAccepted ? 1 : 0, policyVersion, policyAccepted ? received : null, received, received]);
+    const result = await run('INSERT INTO orders(branch_id,order_number,customer_id,received_at,due_at,status,subtotal,discount,total,paid_amount,notes,created_by,pickup_policy_accepted,pickup_policy_version,pickup_policy_accepted_at,pickup_policy_grace_days,pickup_policy_fee_enabled,pickup_policy_fee_daily,pickup_policy_fee_max,pickup_policy_terms,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', [branchId, number, customerId, received, req.body.due_at ? new Date(req.body.due_at).toISOString() : null, 'diterima', subtotal, discount, total, paid, req.body.notes || '', req.user.id, policyAccepted ? 1 : 0, policyVersion, policyAccepted ? received : null, policyAccepted ? policyGraceDays : null, policyAccepted ? policyFeeEnabled : 0, policyAccepted ? policyFeeDaily : 0, policyAccepted ? policyFeeMax : 0, policyTerms, received, received]);
     for (const item of clean) await run('INSERT INTO order_items(order_id,service_id,service_name,unit,quantity,unit_price,total) VALUES(?,?,?,?,?,?,?)', [result.id, item.service_id, item.service_name, item.unit, item.quantity, item.unit_price, item.total]);
     await run('INSERT INTO status_history(order_id,status,note,changed_by,changed_at) VALUES(?,?,?,?,?)', [result.id, 'diterima', 'Pesanan dibuat', req.user.id, received]);
     if (paid) await run('INSERT INTO payments(order_id,amount,method,reference,paid_at,created_by) VALUES(?,?,?,?,?,?)', [result.id, paid, req.body.payment_method || 'Tunai', req.body.payment_reference || '', received, req.user.id]);
@@ -491,9 +511,9 @@ app.get('/api/unclaimed', auth, asyncRoute(async (req, res) => {
   const rows = await all("SELECT o.id,o.branch_id,o.order_number,o.customer_id,o.received_at,o.ready_at,o.due_at,o.total,o.paid_amount,o.storage_fee_amount,o.pickup_policy_accepted,o.status,c.name AS customer_name,c.phone AS customer_phone,c.whatsapp_opt_in,b.name AS branch_name,(SELECT value FROM branch_settings bs WHERE bs.branch_id=o.branch_id AND bs.key='pickup_grace_days') AS pickup_grace_days,(SELECT value FROM branch_settings bs WHERE bs.branch_id=o.branch_id AND bs.key='storage_fee_enabled') AS storage_fee_enabled,(SELECT value FROM branch_settings bs WHERE bs.branch_id=o.branch_id AND bs.key='storage_fee_daily') AS storage_fee_daily,(SELECT value FROM branch_settings bs WHERE bs.branch_id=o.branch_id AND bs.key='storage_fee_max') AS storage_fee_max FROM orders o JOIN customers c ON c.id=o.customer_id JOIN branches b ON b.id=o.branch_id WHERE o.status='siap_diambil' AND o.ready_at IS NOT NULL" + where + ' ORDER BY o.ready_at ASC', branchId ? [branchId] : []);
   const mapped = rows.map(row => {
     const days = Math.max(0, Math.floor((Date.now() - new Date(row.ready_at).getTime()) / 86400000));
-    const grace = Math.max(1, Number(row.pickup_grace_days || 30));
-    const enabled = row.storage_fee_enabled === '1' && row.pickup_policy_accepted === 1;
-    const suggested = enabled && days > grace ? Math.min(money(row.storage_fee_max), money(row.storage_fee_daily) * (days - grace)) : 0;
+    const grace = Math.max(1, Number(row.pickup_policy_accepted ? row.pickup_policy_grace_days : row.pickup_grace_days || 30));
+    const enabled = row.pickup_policy_accepted === 1 && row.pickup_policy_fee_enabled === 1;
+    const suggested = enabled && days > grace ? Math.min(money(row.pickup_policy_fee_max), money(row.pickup_policy_fee_daily) * (days - grace)) : 0;
     return { ...row, days_since_ready: days, grace_days: grace, suggested_storage_fee: suggested, follow_up_required: days >= grace };
   });
   res.json(mapped.filter(row => row.follow_up_required));
@@ -504,13 +524,11 @@ app.patch('/api/orders/:id/storage-fee', auth, roles('owner', 'admin'), asyncRou
   if (!order) return res.status(404).json({ error: 'Pesanan tidak ditemukan.' });
   if (order.status !== 'siap_diambil' || !order.ready_at) return res.status(409).json({ error: 'Biaya penyimpanan hanya dapat ditinjau untuk pesanan siap diambil.' });
   if (!order.pickup_policy_accepted) return res.status(409).json({ error: 'Tidak ada persetujuan ketentuan penyimpanan pada transaksi ini.' });
-  const settings = await all('SELECT key,value FROM branch_settings WHERE branch_id=? AND key IN (?,?,?,?)', [branchId, 'pickup_grace_days', 'storage_fee_enabled', 'storage_fee_daily', 'storage_fee_max']);
-  const config = Object.fromEntries(settings.map(item => [item.key, item.value]));
-  const grace = Math.max(1, Number(config.pickup_grace_days || 30));
+  const grace = Math.max(1, Number(order.pickup_policy_grace_days || 30));
   const days = Math.max(0, Math.floor((Date.now() - new Date(order.ready_at).getTime()) / 86400000));
-  if (days < grace) return res.status(409).json({ error: 'Masa tenggang pengambilan belum terlampaui.' });
-  if (config.storage_fee_enabled !== '1') return res.status(409).json({ error: 'Biaya penyimpanan belum diaktifkan oleh pengelola.' });
-  const amount = money(req.body.amount), daily = money(config.storage_fee_daily), maximum = money(config.storage_fee_max);
+  if (days <= grace) return res.status(409).json({ error: 'Masa tenggang pengambilan belum terlampaui.' });
+  if (order.pickup_policy_fee_enabled !== 1) return res.status(409).json({ error: 'Ketentuan yang disetujui pada transaksi ini tidak mengaktifkan biaya penyimpanan.' });
+  const amount = money(req.body.amount), daily = money(order.pickup_policy_fee_daily), maximum = money(order.pickup_policy_fee_max);
   const suggested = Math.min(maximum, daily * Math.max(0, days - grace));
   const reason = String(req.body.reason || '').trim();
   if (!reason || amount <= 0 || amount > suggested) return res.status(400).json({ error: 'Nominal harus lebih dari nol, tidak melebihi estimasi sistem, dan disertai alasan.' });
@@ -570,6 +588,9 @@ app.patch('/api/settings', auth, roles('owner', 'admin'), asyncRoute(async (req,
   const branchId = await resolveBranch(req, false);
   for (const key of ['store_name', 'store_address', 'store_phone', 'receipt_footer', 'pickup_grace_days', 'storage_fee_enabled', 'storage_fee_daily', 'storage_fee_max']) {
     if (req.body[key] !== undefined) await run('INSERT INTO branch_settings(branch_id,key,value) VALUES(?,?,?) ON CONFLICT(branch_id,key) DO UPDATE SET value=excluded.value', [branchId, key, String(req.body[key]).slice(0, 500)]);
+  }
+  if (['pickup_grace_days', 'storage_fee_enabled', 'storage_fee_daily', 'storage_fee_max'].some(key => req.body[key] !== undefined)) {
+    await run('INSERT INTO branch_settings(branch_id,key,value) VALUES(?,?,?) ON CONFLICT(branch_id,key) DO UPDATE SET value=excluded.value', [branchId, 'pickup_policy_version', 'policy-' + now()]);
   }
   const rows = await all('SELECT key,value FROM branch_settings WHERE branch_id=?', [branchId]);
   res.json(Object.fromEntries(rows.map(row => [row.key, row.value])));
