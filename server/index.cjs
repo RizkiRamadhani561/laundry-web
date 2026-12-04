@@ -46,7 +46,7 @@ async function init(){
  }
  if(!(await get('SELECT COUNT(*) n FROM services')).n){
   const rows=[['Cuci Kering Reguler','Kiloan','kg',7000,3],['Cuci Setrika Reguler','Kiloan','kg',9000,3],['Setrika Saja','Kiloan','kg',6000,2],['Bed Cover','Satuan','pcs',25000,3],['Selimut','Satuan','pcs',18000,3],['Jaket','Satuan','pcs',15000,3]];
-  for(const s of rows) await run('INSERT INTO services(name,category,unit,price,duration_days,description,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)',[s[0],s[1],s[2],s[3],s[4],'Layanan contoh — sesuaikan tarif resmi',now(),now()]);
+  for(const s of rows) await run('INSERT INTO services(name,category,unit,price,duration_days,description,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',[s[0],s[1],s[2],s[3],s[4],'Layanan contoh — sesuaikan tarif resmi',now(),now()]);
  }
  if(!(await get('SELECT COUNT(*) n FROM inventory_items')).n){
   for(const x of [['Detergen','kg',10,2],['Pewangi','liter',8,2],['Plastik kemasan','pcs',100,20]]) await run('INSERT INTO inventory_items(name,unit,stock,min_stock,updated_at) VALUES(?,?,?,?,?)',[...x,now()]);
