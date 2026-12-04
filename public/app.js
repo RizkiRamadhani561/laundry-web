@@ -190,7 +190,6 @@ document.addEventListener('submit',async e=>{
  if(f.id==='passwordForm'){e.preventDefault();await savePassword(f);}
  if(f.id==='userForm'){e.preventDefault();await saveUser(f);}
  if(f.id==='storageFeeForm'){e.preventDefault();const b=Object.fromEntries(new FormData(f));try{await api('/orders/'+b.id+'/storage-fee',{method:'PATCH',body:JSON.stringify({amount:Number(b.amount),reason:b.reason})});notify('Biaya penyimpanan tercatat.');closeModal();openOrderModal(b.id);}catch(err){notify(err.message,true);}}
- if(f.id==='storageFeeForm'){e.preventDefault();const b=Object.fromEntries(new FormData(f));try{await api('/orders/'+b.id+'/storage-fee',{method:'PATCH',body:JSON.stringify({amount:Number(b.amount),reason:b.reason})});notify('Biaya penyimpanan tercatat.');closeModal();openOrderModal(b.id);}catch(err){notify(err.message,true);}}
 });
 document.addEventListener('input',async e=>{
  if(e.target.id==='discount'||e.target.id==='initialPayment')drawCart();
