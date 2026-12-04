@@ -61,9 +61,12 @@ async function initDb() {
   for (const sql of schema) await run(sql);
   for (const b of branchSeeds) await run('INSERT OR IGNORE INTO branches(code,name,address,phone,active,created_at,updated_at) VALUES(?,?,?,?,1,?,?)', [b.code, b.name, b.address, b.phone, now(), now()]);
   await ensureColumn('users', 'branch_id', 'INTEGER REFERENCES branches(id)');
-  await ensureColumn('services', 'branch_id', 'INTEGER NOT NULL DEFAULT 1 REFERENCES branches(id)');
-  await ensureColumn('orders', 'branch_id', 'INTEGER NOT NULL DEFAULT 1 REFERENCES branches(id)');
-  await ensureColumn('inventory_items', 'branch_id', 'INTEGER NOT NULL DEFAULT 1 REFERENCES branches(id)');
+  await ensureColumn('services', 'branch_id', 'INTEGER REFERENCES branches(id)');
+  await ensureColumn('orders', 'branch_id', 'INTEGER REFERENCES branches(id)');
+  await ensureColumn('inventory_items', 'branch_id', 'INTEGER REFERENCES branches(id)');
+  await run('UPDATE services SET branch_id=1 WHERE branch_id IS NULL');
+  await run('UPDATE orders SET branch_id=1 WHERE branch_id IS NULL');
+  await run('UPDATE inventory_items SET branch_id=1 WHERE branch_id IS NULL');
   await run("UPDATE users SET branch_id=NULL WHERE role='owner'");
   await run("UPDATE users SET branch_id=1 WHERE role!='owner' AND branch_id IS NULL");
   await run('CREATE INDEX IF NOT EXISTS idx_orders_branch_received ON orders(branch_id,received_at)');
