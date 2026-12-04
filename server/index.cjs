@@ -432,6 +432,10 @@ app.post('/api/orders', auth, asyncRoute(async (req, res) => {
     if (paid) await run('INSERT INTO payments(order_id,amount,method,reference,paid_at,created_by) VALUES(?,?,?,?,?,?)', [result.id, paid, req.body.payment_method || 'Tunai', req.body.payment_reference || '', received, req.user.id]);
     await run('COMMIT');
     await sendOrderWhatsAppEvent(result.id, branchId, 'order_received');
+    if (paid > 0) {
+      const initialPayment = await get('SELECT id FROM payments WHERE order_id=? ORDER BY id DESC LIMIT 1', [result.id]);
+      if (initialPayment) await sendOrderWhatsAppEvent(result.id, branchId, 'payment_received_' + initialPayment.id, { amount: paid });
+    }
     res.status(201).json(await get('SELECT * FROM orders WHERE id=?', [result.id]));
   } catch (error) { await run('ROLLBACK'); throw error; }
 }));
@@ -586,6 +590,16 @@ app.get('/api/settings', auth, asyncRoute(async (req, res) => {
 }));
 app.patch('/api/settings', auth, roles('owner', 'admin'), asyncRoute(async (req, res) => {
   const branchId = await resolveBranch(req, false);
+  const currentSettings = Object.fromEntries((await all('SELECT key,value FROM branch_settings WHERE branch_id=?', [branchId])).map(row => [row.key, row.value]));
+  const graceValue = req.body.pickup_grace_days ?? currentSettings.pickup_grace_days ?? '30';
+  const feeEnabledValue = req.body.storage_fee_enabled ?? currentSettings.storage_fee_enabled ?? '0';
+  const dailyValue = req.body.storage_fee_daily ?? currentSettings.storage_fee_daily ?? '0';
+  const maximumValue = req.body.storage_fee_max ?? currentSettings.storage_fee_max ?? '0';
+  const graceDays = Number(graceValue), dailyFee = Number(dailyValue), maximumFee = Number(maximumValue);
+  if (!Number.isInteger(graceDays) || graceDays < 1 || graceDays > 365) return res.status(400).json({ error: 'Masa tenggang harus 1 sampai 365 hari.' });
+  if (!['0', '1', 0, 1, false, true].includes(feeEnabledValue)) return res.status(400).json({ error: 'Pilihan biaya penyimpanan tidak valid.' });
+  if (!Number.isSafeInteger(dailyFee) || dailyFee < 0 || !Number.isSafeInteger(maximumFee) || maximumFee < 0) return res.status(400).json({ error: 'Tarif harian dan batas maksimum harus berupa angka Rupiah positif atau nol.' });
+  if (String(feeEnabledValue) === '1' && (dailyFee <= 0 || maximumFee <= 0)) return res.status(400).json({ error: 'Isi biaya harian dan batas maksimum sebelum mengaktifkan biaya penyimpanan.' });
   for (const key of ['store_name', 'store_address', 'store_phone', 'receipt_footer', 'pickup_grace_days', 'storage_fee_enabled', 'storage_fee_daily', 'storage_fee_max']) {
     if (req.body[key] !== undefined) await run('INSERT INTO branch_settings(branch_id,key,value) VALUES(?,?,?) ON CONFLICT(branch_id,key) DO UPDATE SET value=excluded.value', [branchId, key, String(req.body[key]).slice(0, 500)]);
   }
