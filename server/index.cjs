@@ -56,7 +56,8 @@ async function initDb() {
     'CREATE TABLE IF NOT EXISTS inventory_items(id INTEGER PRIMARY KEY, name TEXT NOT NULL, unit TEXT NOT NULL, stock REAL NOT NULL DEFAULT 0, min_stock REAL NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS inventory_movements(id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL REFERENCES inventory_items(id), movement_type TEXT NOT NULL, quantity REAL NOT NULL, note TEXT, created_by INTEGER REFERENCES users(id), created_at TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)',
-    'CREATE TABLE IF NOT EXISTS branch_settings(branch_id INTEGER NOT NULL REFERENCES branches(id) ON DELETE CASCADE, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(branch_id,key))'
+    'CREATE TABLE IF NOT EXISTS branch_settings(branch_id INTEGER NOT NULL REFERENCES branches(id) ON DELETE CASCADE, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(branch_id,key))',
+    'CREATE TABLE IF NOT EXISTS wa_message_logs(id INTEGER PRIMARY KEY,order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,customer_id INTEGER REFERENCES customers(id) ON DELETE SET NULL,branch_id INTEGER REFERENCES branches(id) ON DELETE SET NULL,event_key TEXT NOT NULL,to_phone TEXT NOT NULL,status TEXT NOT NULL,provider_message_id TEXT,error_message TEXT,attempt_count INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,UNIQUE(order_id,event_key))'
   ];
   for (const sql of schema) await run(sql);
   for (const b of branchSeeds) await run('INSERT OR IGNORE INTO branches(code,name,address,phone,active,created_at,updated_at) VALUES(?,?,?,?,1,?,?)', [b.code, b.name, b.address, b.phone, now(), now()]);
@@ -64,9 +65,17 @@ async function initDb() {
   await ensureColumn('services', 'branch_id', 'INTEGER REFERENCES branches(id)');
   await ensureColumn('orders', 'branch_id', 'INTEGER REFERENCES branches(id)');
   await ensureColumn('inventory_items', 'branch_id', 'INTEGER REFERENCES branches(id)');
+  await ensureColumn('customers', 'whatsapp_opt_in', 'INTEGER NOT NULL DEFAULT 0');
+  await ensureColumn('customers', 'whatsapp_opt_in_at', 'TEXT');
+  await ensureColumn('orders', 'ready_at', 'TEXT');
+  await ensureColumn('orders', 'pickup_policy_accepted', 'INTEGER NOT NULL DEFAULT 0');
+  await ensureColumn('orders', 'pickup_policy_version', 'TEXT');
+  await ensureColumn('orders', 'pickup_policy_accepted_at', 'TEXT');
+  await ensureColumn('orders', 'storage_fee_amount', 'INTEGER NOT NULL DEFAULT 0');
   await run('UPDATE services SET branch_id=1 WHERE branch_id IS NULL');
   await run('UPDATE orders SET branch_id=1 WHERE branch_id IS NULL');
   await run('UPDATE inventory_items SET branch_id=1 WHERE branch_id IS NULL');
+  await run("UPDATE orders SET ready_at=COALESCE((SELECT MAX(sh.changed_at) FROM status_history sh WHERE sh.order_id=orders.id AND sh.status='siap_diambil'),updated_at) WHERE status='siap_diambil' AND ready_at IS NULL");
   await run("UPDATE users SET branch_id=NULL WHERE role='owner'");
   await run("UPDATE users SET branch_id=1 WHERE role!='owner' AND branch_id IS NULL");
   await run('CREATE INDEX IF NOT EXISTS idx_orders_branch_received ON orders(branch_id,received_at)');
@@ -99,7 +108,7 @@ async function initDb() {
       const stockRows = branch.id === 1 ? [['Detergen','kg',0,2],['Pewangi','liter',0,2],['Plastik kemasan','pcs',0,20]] : await all('SELECT name,unit,0 AS stock,min_stock FROM inventory_items WHERE branch_id=1 ORDER BY id');
       for (const item of stockRows) await run('INSERT INTO inventory_items(branch_id,name,unit,stock,min_stock,updated_at) VALUES(?,?,?,?,?,?)', [branch.id, item.name, item.unit, item.stock, item.min_stock, now()]);
     }
-    const defaults = { store_name: branchSeeds[branch.id - 1]?.name || "D'Bewok Laundry", store_address: branchSeeds[branch.id - 1]?.address || '', store_phone: branchSeeds[branch.id - 1]?.phone || '', receipt_footer: 'Terima kasih telah menggunakan layanan kami.' };
+    const defaults = { store_name: branchSeeds[branch.id - 1]?.name || "D'Bewok Laundry", store_address: branchSeeds[branch.id - 1]?.address || '', store_phone: branchSeeds[branch.id - 1]?.phone || '', receipt_footer: 'Terima kasih telah menggunakan layanan kami.', pickup_grace_days: '30', storage_fee_enabled: '0', storage_fee_daily: '0', storage_fee_max: '0', pickup_policy_version: '2026-12-v1' };
     for (const [key, value] of Object.entries(defaults)) {
       const legacy = await get('SELECT value FROM settings WHERE key=?', [key]);
       await run('INSERT OR IGNORE INTO branch_settings(branch_id,key,value) VALUES(?,?,?)', [branch.id, key, branch.id === 1 && legacy && String(legacy.value).trim() ? legacy.value : value]);
@@ -132,7 +141,89 @@ async function resolveBranch(req, allowAll = false) {
   return id;
 }
 
-app.get('/api/health', (req, res) => res.json({ ok: true, app: "D'Bewok Laundry POS", branch_mode: 'multi-branch' }));
+
+function normalizeWhatsAppNumber(value) { return String(value || '').replace(/\D/g, ''); }
+function whatsappConfig() {
+  return { version: process.env.WHATSAPP_GRAPH_API_VERSION, phoneNumberId: process.env.WHATSAPP_PHONE_NUMBER_ID, token: process.env.WHATSAPP_ACCESS_TOKEN, language: process.env.WHATSAPP_TEMPLATE_LANGUAGE || 'id' };
+}
+function whatsappConfigured() {
+  const c = whatsappConfig();
+  return Boolean(c.version && c.phoneNumberId && c.token);
+}
+function whatsappTemplateName(eventKey) {
+  return ({
+    order_received: process.env.WHATSAPP_TEMPLATE_ORDER_RECEIVED,
+    order_status: process.env.WHATSAPP_TEMPLATE_ORDER_STATUS,
+    order_ready: process.env.WHATSAPP_TEMPLATE_ORDER_READY,
+    payment_received: process.env.WHATSAPP_TEMPLATE_PAYMENT_RECEIVED,
+    pickup_reminder: process.env.WHATSAPP_TEMPLATE_PICKUP_REMINDER
+  })[eventKey] || '';
+}
+async function sendWhatsAppTemplateRaw(to, templateName, params) {
+  const config = whatsappConfig();
+  if (!config.version || !config.phoneNumberId || !config.token) throw fail(503, 'WhatsApp Cloud API belum dikonfigurasi.');
+  if (!templateName) throw fail(503, 'Nama template WhatsApp belum diatur atau belum disetujui Meta.');
+  const recipient = normalizeWhatsAppNumber(to);
+  if (recipient.length < 8) throw fail(400, 'Nomor WhatsApp pelanggan tidak valid. Gunakan format internasional, misalnya 62812xxxxxxx.');
+  const response = await fetch('https://graph.facebook.com/' + config.version + '/' + config.phoneNumberId + '/messages', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + config.token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      messaging_product: 'whatsapp', recipient_type: 'individual', to: recipient, type: 'template',
+      template: { name: templateName, language: { code: config.language }, components: [{ type: 'body', parameters: params.map(value => ({ type: 'text', text: String(value ?? '-') })) }] }
+    }),
+    signal: AbortSignal.timeout(15000)
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw fail(502, data.error?.message || 'Meta WhatsApp API menolak permintaan pesan.');
+  return data.messages?.[0]?.id || null;
+}
+function displayDate(value) {
+  if (!value) return 'sesuai konfirmasi cabang';
+  return new Date(value).toLocaleDateString('id-ID', { day: '2-digit', month: 'long', year: 'numeric', timeZone: 'Asia/Jakarta' });
+}
+async function sendOrderWhatsAppEvent(orderId, branchId, eventKey, extra = {}) {
+  const row = await get('SELECT o.*,c.id AS customer_id,c.name AS customer_name,c.phone,c.whatsapp_opt_in,b.name AS branch_name,b.phone AS branch_phone FROM orders o JOIN customers c ON c.id=o.customer_id JOIN branches b ON b.id=o.branch_id WHERE o.id=? AND o.branch_id=?', [orderId, branchId]);
+  if (!row) return { status: 'not_found' };
+  const existing = await get('SELECT * FROM wa_message_logs WHERE order_id=? AND event_key=?', [orderId, eventKey]);
+  if (existing && ['submitted', 'skipped_no_consent'].includes(existing.status)) return { status: existing.status };
+  const toPhone = normalizeWhatsAppNumber(row.phone);
+  if (existing) await run('UPDATE wa_message_logs SET status=?,error_message=NULL,attempt_count=attempt_count+1,updated_at=? WHERE id=?', ['pending', now(), existing.id]);
+  else await run('INSERT INTO wa_message_logs(order_id,customer_id,branch_id,event_key,to_phone,status,attempt_count,created_at,updated_at) VALUES(?,?,?,?,?,?,1,?,?)', [orderId, row.customer_id, branchId, eventKey, toPhone || '-', 'pending', now(), now()]);
+  const log = existing || await get('SELECT * FROM wa_message_logs WHERE order_id=? AND event_key=?', [orderId, eventKey]);
+  if (!row.whatsapp_opt_in) {
+    await run('UPDATE wa_message_logs SET status=?,error_message=?,updated_at=? WHERE id=?', ['skipped_no_consent', 'Pelanggan belum menyetujui notifikasi WhatsApp.', now(), log.id]);
+    return { status: 'skipped_no_consent' };
+  }
+  const paramsByEvent = {
+    order_received: [row.customer_name, row.order_number, row.branch_name, displayDate(row.due_at), money(row.total)],
+    order_status: [row.customer_name, row.order_number, row.branch_name, extra.status_label || 'diperbarui'],
+    order_ready: [row.customer_name, row.order_number, row.branch_name, displayDate(row.ready_at), money(Math.max(0, row.total - row.paid_amount))],
+    payment_received: [row.customer_name, row.order_number, row.branch_name, money(extra.amount || 0), money(Math.max(0, row.total - row.paid_amount))],
+    pickup_reminder: [row.customer_name, row.order_number, row.branch_name, String(extra.days || 30), row.branch_phone || 'hubungi cabang']
+  };
+  try {
+    const messageId = await sendWhatsAppTemplateRaw(row.phone, whatsappTemplateName(eventKey), paramsByEvent[eventKey] || []);
+    await run('UPDATE wa_message_logs SET status=?,provider_message_id=?,error_message=NULL,updated_at=? WHERE id=?', ['submitted', messageId, now(), log.id]);
+    return { status: 'submitted', message_id: messageId };
+  } catch (error) {
+    await run('UPDATE wa_message_logs SET status=?,error_message=?,updated_at=? WHERE id=?', ['failed', String(error.message || error).slice(0, 500), now(), log.id]);
+    return { status: 'failed', error: error.message || String(error) };
+  }
+}
+async function scanUnclaimedOrders() {
+  if (!whatsappConfigured()) return;
+  const rows = await all("SELECT id,branch_id,ready_at FROM orders WHERE status='siap_diambil' AND ready_at IS NOT NULL");
+  const stages = [3, 7, 14, 30, 45, 60, 90];
+  for (const order of rows) {
+    const days = Math.floor((Date.now() - new Date(order.ready_at).getTime()) / 86400000);
+    if (days < stages[0]) continue;
+    const stage = stages.filter(n => days >= n).pop();
+    await sendOrderWhatsAppEvent(order.id, order.branch_id, 'pickup_reminder', { days: stage });
+  }
+}
+
+app.get('/api/health', (req, res) => res.json({ ok: true, app: "D'Bewok Laundry POS", branch_mode: 'multi-branch', whatsapp_configured: whatsappConfigured() }));
 app.post('/api/auth/login', asyncRoute(async (req, res) => {
   await run('DELETE FROM sessions WHERE expires_at<?', [now()]);
   const email = String(req.body.email || '').trim().toLowerCase();
@@ -214,14 +305,17 @@ app.get('/api/customers', auth, asyncRoute(async (req, res) => {
 app.post('/api/customers', auth, asyncRoute(async (req, res) => {
   const name = String(req.body.name || '').trim();
   if (!name) return res.status(400).json({ error: 'Nama pelanggan wajib diisi.' });
-  const result = await run('INSERT INTO customers(name,phone,address,notes,created_at,updated_at) VALUES(?,?,?,?,?,?)', [name, req.body.phone || '', req.body.address || '', req.body.notes || '', now(), now()]);
+  const optIn = req.body.whatsapp_opt_in === true || req.body.whatsapp_opt_in === 1 || req.body.whatsapp_opt_in === '1';
+  const result = await run('INSERT INTO customers(name,phone,address,notes,whatsapp_opt_in,whatsapp_opt_in_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)', [name, req.body.phone || '', req.body.address || '', req.body.notes || '', optIn ? 1 : 0, optIn ? now() : null, now(), now()]);
   res.status(201).json(await get('SELECT * FROM customers WHERE id=?', [result.id]));
 }));
 app.patch('/api/customers/:id', auth, asyncRoute(async (req, res) => {
   const customer = await get('SELECT * FROM customers WHERE id=?', [req.params.id]);
   if (!customer) return res.status(404).json({ error: 'Pelanggan tidak ditemukan.' });
+  const optInSpecified = Object.prototype.hasOwnProperty.call(req.body, 'whatsapp_opt_in');
+  const optIn = optInSpecified ? (req.body.whatsapp_opt_in === true || req.body.whatsapp_opt_in === 1 || req.body.whatsapp_opt_in === '1' ? 1 : 0) : customer.whatsapp_opt_in;
   const v = { name: req.body.name ?? customer.name, phone: req.body.phone ?? customer.phone, address: req.body.address ?? customer.address, notes: req.body.notes ?? customer.notes };
-  await run('UPDATE customers SET name=?,phone=?,address=?,notes=?,updated_at=? WHERE id=?', [v.name, v.phone, v.address, v.notes, now(), customer.id]);
+  await run('UPDATE customers SET name=?,phone=?,address=?,notes=?,whatsapp_opt_in=?,whatsapp_opt_in_at=?,updated_at=? WHERE id=?', [v.name, v.phone, v.address, v.notes, optIn, optIn ? (customer.whatsapp_opt_in_at || now()) : null, now(), customer.id]);
   res.json(await get('SELECT * FROM customers WHERE id=?', [customer.id]));
 }));
 
@@ -277,9 +371,11 @@ app.post('/api/orders', auth, asyncRoute(async (req, res) => {
   if (!items.length) return res.status(400).json({ error: 'Tambahkan minimal satu layanan.' });
   let customerId = Number(req.body.customer_id);
   if (!customerId && req.body.new_customer && String(req.body.new_customer.name || '').trim()) {
-    const c = await run('INSERT INTO customers(name,phone,address,notes,created_at,updated_at) VALUES(?,?,?,?,?,?)', [String(req.body.new_customer.name).trim(), req.body.new_customer.phone || '', req.body.new_customer.address || '', '', now(), now()]);
+    const newOptIn = req.body.new_customer.whatsapp_opt_in === true || req.body.new_customer.whatsapp_opt_in === 1 || req.body.new_customer.whatsapp_opt_in === '1';
+    const c = await run('INSERT INTO customers(name,phone,address,notes,whatsapp_opt_in,whatsapp_opt_in_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)', [String(req.body.new_customer.name).trim(), req.body.new_customer.phone || '', req.body.new_customer.address || '', '', newOptIn ? 1 : 0, newOptIn ? now() : null, now(), now()]);
     customerId = c.id;
   }
+  if (customerId && (req.body.whatsapp_opt_in === true || req.body.whatsapp_opt_in === 1 || req.body.whatsapp_opt_in === '1')) await run('UPDATE customers SET whatsapp_opt_in=1,whatsapp_opt_in_at=COALESCE(whatsapp_opt_in_at,?) WHERE id=?', [now(), customerId]);
   if (!(await get('SELECT id FROM customers WHERE id=?', [customerId]))) return res.status(400).json({ error: 'Pilih atau masukkan pelanggan.' });
   const clean = [];
   for (const item of items) {
@@ -294,13 +390,17 @@ app.post('/api/orders', auth, asyncRoute(async (req, res) => {
   const paid = Math.min(total, money(req.body.initial_payment));
   const received = now();
   const number = orderNo(branch.code);
+  const settingsVersion = await get("SELECT value FROM branch_settings WHERE branch_id=? AND key='pickup_policy_version'", [branchId]);
+  const policyAccepted = req.body.pickup_policy_accepted === true || req.body.pickup_policy_accepted === 1 || req.body.pickup_policy_accepted === '1';
+  const policyVersion = policyAccepted ? (settingsVersion?.value || '2026-12-v1') : null;
   await run('BEGIN IMMEDIATE');
   try {
-    const result = await run('INSERT INTO orders(branch_id,order_number,customer_id,received_at,due_at,status,subtotal,discount,total,paid_amount,notes,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)', [branchId, number, customerId, received, req.body.due_at ? new Date(req.body.due_at).toISOString() : null, 'diterima', subtotal, discount, total, paid, req.body.notes || '', req.user.id, received, received]);
+    const result = await run('INSERT INTO orders(branch_id,order_number,customer_id,received_at,due_at,status,subtotal,discount,total,paid_amount,notes,created_by,pickup_policy_accepted,pickup_policy_version,pickup_policy_accepted_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', [branchId, number, customerId, received, req.body.due_at ? new Date(req.body.due_at).toISOString() : null, 'diterima', subtotal, discount, total, paid, req.body.notes || '', req.user.id, policyAccepted ? 1 : 0, policyVersion, policyAccepted ? received : null, received, received]);
     for (const item of clean) await run('INSERT INTO order_items(order_id,service_id,service_name,unit,quantity,unit_price,total) VALUES(?,?,?,?,?,?,?)', [result.id, item.service_id, item.service_name, item.unit, item.quantity, item.unit_price, item.total]);
     await run('INSERT INTO status_history(order_id,status,note,changed_by,changed_at) VALUES(?,?,?,?,?)', [result.id, 'diterima', 'Pesanan dibuat', req.user.id, received]);
     if (paid) await run('INSERT INTO payments(order_id,amount,method,reference,paid_at,created_by) VALUES(?,?,?,?,?,?)', [result.id, paid, req.body.payment_method || 'Tunai', req.body.payment_reference || '', received, req.user.id]);
     await run('COMMIT');
+    await sendOrderWhatsAppEvent(result.id, branchId, 'order_received');
     res.status(201).json(await get('SELECT * FROM orders WHERE id=?', [result.id]));
   } catch (error) { await run('ROLLBACK'); throw error; }
 }));
@@ -313,8 +413,11 @@ app.patch('/api/orders/:id/status', auth, asyncRoute(async (req, res) => {
   if (['selesai', 'dibatalkan'].includes(order.status)) return res.status(409).json({ error: 'Pesanan selesai/dibatalkan tidak dapat diubah.' });
   if (next === 'selesai' && order.paid_amount < order.total) return res.status(409).json({ error: 'Pesanan harus lunas sebelum ditandai selesai.' });
   if (next === 'dibatalkan' && order.paid_amount > 0) return res.status(409).json({ error: 'Pesanan dengan pembayaran tidak dapat dibatalkan tanpa proses rekonsiliasi.' });
-  await run('UPDATE orders SET status=?,updated_at=? WHERE id=? AND branch_id=?', [next, now(), order.id, branchId]);
-  await run('INSERT INTO status_history(order_id,status,note,changed_by,changed_at) VALUES(?,?,?,?,?)', [order.id, next, req.body.note || '', req.user.id, now()]);
+  const changedAt = now();
+  await run('UPDATE orders SET status=?,ready_at=?,updated_at=? WHERE id=? AND branch_id=?', [next, next === 'siap_diambil' ? changedAt : null, changedAt, order.id, branchId]);
+  await run('INSERT INTO status_history(order_id,status,note,changed_by,changed_at) VALUES(?,?,?,?,?)', [order.id, next, req.body.note || '', req.user.id, changedAt]);
+  if (next === 'siap_diambil') await sendOrderWhatsAppEvent(order.id, branchId, 'order_ready');
+  else await sendOrderWhatsAppEvent(order.id, branchId, 'order_status', { status_label: ({diterima:'Diterima',dicuci:'Sedang dicuci',dikeringkan:'Dikeringkan',disetrika:'Disetrika',selesai:'Selesai',dibatalkan:'Dibatalkan'})[next] || next });
   res.json(await get('SELECT * FROM orders WHERE id=?', [order.id]));
 }));
 app.post('/api/orders/:id/payments', auth, asyncRoute(async (req, res) => {
@@ -367,6 +470,67 @@ app.get('/api/inventory/:id/movements', auth, asyncRoute(async (req, res) => {
   res.json(await all('SELECT * FROM inventory_movements WHERE item_id=? ORDER BY id DESC LIMIT 100', [item.id]));
 }));
 
+
+app.get('/api/unclaimed', auth, asyncRoute(async (req, res) => {
+  const branchId = await resolveBranch(req, true);
+  const where = branchId ? ' AND o.branch_id=?' : '';
+  const rows = await all("SELECT o.id,o.branch_id,o.order_number,o.customer_id,o.received_at,o.ready_at,o.due_at,o.total,o.paid_amount,o.storage_fee_amount,o.pickup_policy_accepted,o.status,c.name AS customer_name,c.phone AS customer_phone,c.whatsapp_opt_in,b.name AS branch_name,(SELECT value FROM branch_settings bs WHERE bs.branch_id=o.branch_id AND bs.key='pickup_grace_days') AS pickup_grace_days,(SELECT value FROM branch_settings bs WHERE bs.branch_id=o.branch_id AND bs.key='storage_fee_enabled') AS storage_fee_enabled,(SELECT value FROM branch_settings bs WHERE bs.branch_id=o.branch_id AND bs.key='storage_fee_daily') AS storage_fee_daily,(SELECT value FROM branch_settings bs WHERE bs.branch_id=o.branch_id AND bs.key='storage_fee_max') AS storage_fee_max FROM orders o JOIN customers c ON c.id=o.customer_id JOIN branches b ON b.id=o.branch_id WHERE o.status='siap_diambil' AND o.ready_at IS NOT NULL" + where + ' ORDER BY o.ready_at ASC', branchId ? [branchId] : []);
+  const mapped = rows.map(row => {
+    const days = Math.max(0, Math.floor((Date.now() - new Date(row.ready_at).getTime()) / 86400000));
+    const grace = Math.max(1, Number(row.pickup_grace_days || 30));
+    const enabled = row.storage_fee_enabled === '1' && row.pickup_policy_accepted === 1;
+    const suggested = enabled && days > grace ? Math.min(money(row.storage_fee_max), money(row.storage_fee_daily) * (days - grace)) : 0;
+    return { ...row, days_since_ready: days, grace_days: grace, suggested_storage_fee: suggested, follow_up_required: days >= grace };
+  });
+  res.json(mapped.filter(row => row.follow_up_required));
+}));
+app.patch('/api/orders/:id/storage-fee', auth, roles('owner', 'admin'), asyncRoute(async (req, res) => {
+  const branchId = await resolveBranch(req, false);
+  const order = await get('SELECT * FROM orders WHERE id=? AND branch_id=?', [req.params.id, branchId]);
+  if (!order) return res.status(404).json({ error: 'Pesanan tidak ditemukan.' });
+  if (order.status !== 'siap_diambil' || !order.ready_at) return res.status(409).json({ error: 'Biaya penyimpanan hanya dapat ditinjau untuk pesanan siap diambil.' });
+  if (!order.pickup_policy_accepted) return res.status(409).json({ error: 'Tidak ada persetujuan ketentuan penyimpanan pada transaksi ini.' });
+  const settings = await all('SELECT key,value FROM branch_settings WHERE branch_id=? AND key IN (?,?,?,?)', [branchId, 'pickup_grace_days', 'storage_fee_enabled', 'storage_fee_daily', 'storage_fee_max']);
+  const config = Object.fromEntries(settings.map(item => [item.key, item.value]));
+  const grace = Math.max(1, Number(config.pickup_grace_days || 30));
+  const days = Math.max(0, Math.floor((Date.now() - new Date(order.ready_at).getTime()) / 86400000));
+  if (days < grace) return res.status(409).json({ error: 'Masa tenggang pengambilan belum terlampaui.' });
+  if (config.storage_fee_enabled !== '1') return res.status(409).json({ error: 'Biaya penyimpanan belum diaktifkan oleh pengelola.' });
+  const amount = money(req.body.amount), daily = money(config.storage_fee_daily), maximum = money(config.storage_fee_max);
+  const suggested = Math.min(maximum, daily * Math.max(0, days - grace));
+  const reason = String(req.body.reason || '').trim();
+  if (!reason || amount <= 0 || amount > suggested) return res.status(400).json({ error: 'Nominal harus lebih dari nol, tidak melebihi estimasi sistem, dan disertai alasan.' });
+  const difference = amount - money(order.storage_fee_amount);
+  await run('UPDATE orders SET storage_fee_amount=?,total=MAX(0,total+?),updated_at=? WHERE id=? AND branch_id=?', [amount, difference, now(), order.id, branchId]);
+  await run('INSERT INTO status_history(order_id,status,note,changed_by,changed_at) VALUES(?,?,?,?,?)', [order.id, order.status, 'Biaya penyimpanan ditetapkan pengelola sebesar Rp' + amount + '. Alasan: ' + reason, req.user.id, now()]);
+  res.json(await get('SELECT * FROM orders WHERE id=?', [order.id]));
+}));
+app.get('/api/whatsapp/status', auth, roles('owner'), (req, res) => {
+  res.json({
+    configured: whatsappConfigured(),
+    phone_number_id_present: Boolean(process.env.WHATSAPP_PHONE_NUMBER_ID),
+    access_token_present: Boolean(process.env.WHATSAPP_ACCESS_TOKEN),
+    graph_api_version_present: Boolean(process.env.WHATSAPP_GRAPH_API_VERSION),
+    templates: {
+      order_received: Boolean(process.env.WHATSAPP_TEMPLATE_ORDER_RECEIVED),
+      order_status: Boolean(process.env.WHATSAPP_TEMPLATE_ORDER_STATUS),
+      order_ready: Boolean(process.env.WHATSAPP_TEMPLATE_ORDER_READY),
+      payment_received: Boolean(process.env.WHATSAPP_TEMPLATE_PAYMENT_RECEIVED),
+      pickup_reminder: Boolean(process.env.WHATSAPP_TEMPLATE_PICKUP_REMINDER)
+    }
+  });
+});
+app.post('/api/whatsapp/test', auth, roles('owner'), asyncRoute(async (req, res) => {
+  if (req.body.confirm_test_recipient !== true) return res.status(400).json({ error: 'Konfirmasikan bahwa nomor tujuan adalah nomor yang berwenang menerima pesan uji.' });
+  const messageId = await sendWhatsAppTemplateRaw(req.body.to, whatsappTemplateName('order_received'), ['Pengujian', 'DB-TEST-0001', "D'Bewok Laundry", displayDate(now()), money(0)]);
+  res.json({ ok: true, provider_message_id: messageId, message: 'Permintaan pesan uji diterima oleh Meta. Status terkirim ke perangkat belum dipastikan.' });
+}));
+app.get('/api/whatsapp/logs', auth, roles('owner', 'admin'), asyncRoute(async (req, res) => {
+  const branchId = await resolveBranch(req, true);
+  const where = branchId ? 'WHERE w.branch_id=?' : '';
+  res.json(await all('SELECT w.*,c.name AS customer_name,b.name AS branch_name FROM wa_message_logs w LEFT JOIN customers c ON c.id=w.customer_id LEFT JOIN branches b ON b.id=w.branch_id ' + where + ' ORDER BY w.id DESC LIMIT 200', branchId ? [branchId] : []));
+}));
+
 app.get('/api/reports', auth, asyncRoute(async (req, res) => {
   const branchId = await resolveBranch(req, true);
   const from = String(req.query.from || now().slice(0, 10));
@@ -390,7 +554,7 @@ app.get('/api/settings', auth, asyncRoute(async (req, res) => {
 }));
 app.patch('/api/settings', auth, roles('owner', 'admin'), asyncRoute(async (req, res) => {
   const branchId = await resolveBranch(req, false);
-  for (const key of ['store_name', 'store_address', 'store_phone', 'receipt_footer']) {
+  for (const key of ['store_name', 'store_address', 'store_phone', 'receipt_footer', 'pickup_grace_days', 'storage_fee_enabled', 'storage_fee_daily', 'storage_fee_max']) {
     if (req.body[key] !== undefined) await run('INSERT INTO branch_settings(branch_id,key,value) VALUES(?,?,?) ON CONFLICT(branch_id,key) DO UPDATE SET value=excluded.value', [branchId, key, String(req.body[key]).slice(0, 500)]);
   }
   const rows = await all('SELECT key,value FROM branch_settings WHERE branch_id=?', [branchId]);
@@ -423,4 +587,8 @@ app.use((error, req, res, next) => {
 app.use(express.static(path.join(__dirname, '..', 'public')));
 app.get('*', (req, res) => res.sendFile(path.join(__dirname, '..', 'public', 'index.html')));
 
-initDb().then(() => app.listen(PORT, '0.0.0.0', () => console.log("D'Bewok Laundry multi-branch POS berjalan pada port " + PORT))).catch(error => { console.error(error); process.exit(1); });
+initDb().then(() => {
+  app.listen(PORT, '0.0.0.0', () => console.log("D'Bewok Laundry multi-branch POS berjalan pada port " + PORT));
+  scanUnclaimedOrders().catch(error => console.error('Pickup reminder scan:', error));
+  setInterval(() => scanUnclaimedOrders().catch(error => console.error('Pickup reminder scan:', error)), 6 * 60 * 60 * 1000);
+}).catch(error => { console.error(error); process.exit(1); });
