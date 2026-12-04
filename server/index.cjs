@@ -603,7 +603,9 @@ app.patch('/api/settings', auth, roles('owner', 'admin'), asyncRoute(async (req,
   for (const key of ['store_name', 'store_address', 'store_phone', 'receipt_footer', 'pickup_grace_days', 'storage_fee_enabled', 'storage_fee_daily', 'storage_fee_max']) {
     if (req.body[key] !== undefined) await run('INSERT INTO branch_settings(branch_id,key,value) VALUES(?,?,?) ON CONFLICT(branch_id,key) DO UPDATE SET value=excluded.value', [branchId, key, String(req.body[key]).slice(0, 500)]);
   }
-  if (['pickup_grace_days', 'storage_fee_enabled', 'storage_fee_daily', 'storage_fee_max'].some(key => req.body[key] !== undefined)) {
+  const pickupPolicyChanged = ['pickup_grace_days', 'storage_fee_enabled', 'storage_fee_daily', 'storage_fee_max']
+    .some(key => req.body[key] !== undefined && String(req.body[key]) !== String(currentSettings[key] ?? ''));
+  if (pickupPolicyChanged) {
     await run('INSERT INTO branch_settings(branch_id,key,value) VALUES(?,?,?) ON CONFLICT(branch_id,key) DO UPDATE SET value=excluded.value', [branchId, 'pickup_policy_version', 'policy-' + now()]);
   }
   const rows = await all('SELECT key,value FROM branch_settings WHERE branch_id=?', [branchId]);
