@@ -19,3 +19,9 @@
 .branch-summary-card>div{min-width:0}
 @media(max-width:900px){.branch-admin-grid,.branch-summary-grid{grid-template-columns:1fr 1fr}.workspace select{width:94px;max-width:94px}}
 @media(max-width:600px){.branch-admin-grid,.branch-summary-grid{grid-template-columns:1fr}.workspace{gap:6px}.workspace select{width:86px;max-width:86px;font-size:8px;padding-inline:6px}}
+/* Consent and pickup-policy controls */
+.consent-line{display:flex;align-items:flex-start;gap:10px;padding:11px 12px;border:1px solid #dce9e1;border-radius:8px;background:#f7faf8;color:#526e61;font-size:10px;line-height:1.6;margin:10px 0}
+.consent-line input{width:16px;height:16px;flex:0 0 16px;margin:1px 0 0;accent-color:#176a56}
+.consent-line span{flex:1}
+.settings-grid .modal-form hr{width:100%;border:0;border-top:1px solid #e8efea;margin:4px 0}
+.settings-grid .modal-form h3{font-size:13px;margin:5px 0}
