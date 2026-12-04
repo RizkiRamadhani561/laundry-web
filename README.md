@@ -22,6 +22,8 @@ Nama, alamat, dan nomor kontak cabang awal diisi berdasarkan listing direktori p
 - **Laporan:** laporan masing-masing cabang atau konsolidasi pemilik berdasarkan rentang tanggal, dengan ekspor CSV.
 - **Pengguna dan hak akses:** owner lintas cabang; admin/kasir/operator ditempatkan pada satu cabang.
 - **Identitas cabang:** pengaturan nama, alamat, nomor telepon, dan footer nota per cabang.
+- **WhatsApp Business:** notifikasi transaksi, perubahan status, laundry siap diambil, pembayaran, dan pengingat pengambilan. Pesan hanya dikirim kepada pelanggan dengan izin WhatsApp yang tercatat.
+- **Laundry belum diambil:** daftar tindak lanjut sejak status “Siap Diambil”, pengingat bertahap, dan opsi biaya penyimpanan yang memerlukan persetujuan pelanggan sebelumnya. Tidak ada penyitaan atau perpindahan hak milik otomatis.
 
 ## Menjalankan secara lokal
 1. Gunakan Node.js 22 atau lebih baru (disarankan Node.js LTS yang masih didukung).
@@ -40,11 +42,32 @@ Tarif contoh hanya template awal agar katalog tidak kosong. Verifikasi dan ubah 
 ## Deployment
 GitHub menyimpan kode, bukan menjalankan server. Aplikasi membutuhkan hosting Node.js dengan disk/volume persisten. Atur \`DATA_DIR\` ke volume permanen, \`NODE_ENV=production\`, \`PORT\`, serta \`SEED_ADMIN_PASSWORD\`. Gunakan HTTPS dan buat backup SQLite terjadwal. GitHub Pages tidak dapat menjalankan Express maupun SQLite.
 
+## WhatsApp Business Cloud API
+1. Siapkan Meta Business Portfolio, aplikasi Meta, akun WhatsApp Business, dan nomor telepon.
+2. Dapatkan Phone Number ID, Access Token, dan Graph API version dari konfigurasi Meta.
+3. Buat template notifikasi di WhatsApp Manager dan tunggu persetujuan Meta.
+4. Isi environment variables dari .env.example pada server hosting. Jangan pernah menyimpan access token di source code atau commit ke GitHub.
+5. Template body memakai parameter berurutan:
+   - order_received: nama pelanggan, nomor pesanan, cabang, target selesai, total.
+   - order_status: nama pelanggan, nomor pesanan, cabang, status.
+   - order_ready: nama pelanggan, nomor pesanan, cabang, tanggal siap diambil, sisa tagihan.
+   - payment_received: nama pelanggan, nomor pesanan, cabang, nominal diterima, sisa tagihan.
+   - pickup_reminder: nama pelanggan, nomor pesanan, cabang, jumlah hari, kontak cabang.
+
+Permintaan pesan yang diterima Meta dicatat sebagai submitted; ini tidak membuktikan pesan telah sampai atau dibaca. Webhook konfirmasi delivered/read belum diimplementasikan.
+
+## Laundry belum diambil
+Waktu penghitungan dimulai ketika status order berubah menjadi siap_diambil, bukan tanggal target selesai. Masa tenggang dapat diatur per cabang (default 30 hari). Pengingat dijadwalkan pada hari ke-3, 7, 14, 30, 45, 60, dan 90; proses pemindaian berjalan setiap enam jam jika WhatsApp Cloud API dikonfigurasi.
+
+Biaya penyimpanan nonaktif secara default. Jika pengelola mengaktifkannya, tarif harian dan batas maksimum perlu diatur per cabang. Sistem hanya mengizinkan owner/admin meninjau biaya untuk pesanan yang melewati masa tenggang serta memiliki persetujuan ketentuan yang tercatat saat transaksi. Barang tidak otomatis disita, dibuang, atau dialihkan kepemilikannya.
+
 ## Batasan yang perlu diketahui
 - Penggunaan detergen/pewangi belum otomatis dihitung dari berat cucian; mutasi inventaris masih dicatat manual.
 - Transfer stok antar-cabang belum dibuat sebagai transaksi dua sisi; gunakan prosedur pencatatan mutasi yang disetujui pengelola sampai modul transfer disediakan.
 - Cetak nota memanggil dialog cetak browser; integrasi langsung ke printer thermal/ESC-POS belum tersedia.
 - Data pelanggan disimpan bersama, sedangkan transaksi, tarif, dan stok dipisahkan per cabang.
-- Refund, layanan antar-jemput, pajak, biaya tambahan, dan SOP khusus cabang perlu ditetapkan sebelum penerapan penuh.
+- Refund, layanan antar-jemput, pajak, dan SOP khusus cabang perlu ditetapkan sebelum penerapan penuh.
+- Biaya penyimpanan hanya dapat diberlakukan dengan ketentuan transparan dan persetujuan pelanggan sebelumnya; penerapan akhir kebijakan barang tertinggal perlu ditinjau secara hukum.
+- Integrasi WhatsApp belum aktif tanpa kredensial Meta dan template disetujui. Log submitted hanya menyatakan permintaan diterima API, belum ada webhook konfirmasi terkirim/dibaca.
 
 Lihat \`docs/API.md\` untuk ringkasan endpoint.
