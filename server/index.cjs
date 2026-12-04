@@ -195,15 +195,18 @@ async function sendOrderWhatsAppEvent(orderId, branchId, eventKey, extra = {}) {
     await run('UPDATE wa_message_logs SET status=?,error_message=?,updated_at=? WHERE id=?', ['skipped_no_consent', 'Pelanggan belum menyetujui notifikasi WhatsApp.', now(), log.id]);
     return { status: 'skipped_no_consent' };
   }
+  const templateKey = ['order_status', 'order_ready', 'payment_received', 'pickup_reminder'].find(prefix => eventKey === prefix || eventKey.startsWith(prefix + '_')) || eventKey;
+  const stageMatch = eventKey.match(/_(\d+)d$/);
+  const reminderDays = Number(extra.days || stageMatch?.[1] || 30);
   const paramsByEvent = {
     order_received: [row.customer_name, row.order_number, row.branch_name, displayDate(row.due_at), money(row.total)],
     order_status: [row.customer_name, row.order_number, row.branch_name, extra.status_label || 'diperbarui'],
     order_ready: [row.customer_name, row.order_number, row.branch_name, displayDate(row.ready_at), money(Math.max(0, row.total - row.paid_amount))],
     payment_received: [row.customer_name, row.order_number, row.branch_name, money(extra.amount || 0), money(Math.max(0, row.total - row.paid_amount))],
-    pickup_reminder: [row.customer_name, row.order_number, row.branch_name, String(extra.days || 30), row.branch_phone || 'hubungi cabang']
+    pickup_reminder: [row.customer_name, row.order_number, row.branch_name, String(reminderDays), row.branch_phone || 'hubungi cabang']
   };
   try {
-    const messageId = await sendWhatsAppTemplateRaw(row.phone, whatsappTemplateName(eventKey), paramsByEvent[eventKey] || []);
+    const messageId = await sendWhatsAppTemplateRaw(row.phone, whatsappTemplateName(templateKey), paramsByEvent[templateKey] || []);
     await run('UPDATE wa_message_logs SET status=?,provider_message_id=?,error_message=NULL,updated_at=? WHERE id=?', ['submitted', messageId, now(), log.id]);
     return { status: 'submitted', message_id: messageId };
   } catch (error) {
@@ -219,7 +222,7 @@ async function scanUnclaimedOrders() {
     const days = Math.floor((Date.now() - new Date(order.ready_at).getTime()) / 86400000);
     if (days < stages[0]) continue;
     const stage = stages.filter(n => days >= n).pop();
-    await sendOrderWhatsAppEvent(order.id, order.branch_id, 'pickup_reminder', { days: stage });
+    await sendOrderWhatsAppEvent(order.id, order.branch_id, 'pickup_reminder_' + stage + 'd', { days: stage });
   }
 }
 
@@ -265,7 +268,8 @@ app.post('/api/branches', auth, roles('owner'), asyncRoute(async (req, res) => {
   if (!name || !code) return res.status(400).json({ error: 'Nama dan kode cabang wajib diisi.' });
   const result = await run('INSERT INTO branches(code,name,address,phone,active,created_at,updated_at) VALUES(?,?,?,?,1,?,?)', [code, name, req.body.address || '', req.body.phone || '', now(), now()]);
   const branch = await get('SELECT * FROM branches WHERE id=?', [result.id]);
-  for (const [key, value] of Object.entries({ store_name: name, store_address: branch.address || '', store_phone: branch.phone || '', receipt_footer: 'Terima kasih telah menggunakan layanan kami.' })) await run('INSERT OR IGNORE INTO branch_settings(branch_id,key,value) VALUES(?,?,?)', [branch.id, key, value]);
+  const branchDefaults = { store_name: name, store_address: branch.address || '', store_phone: branch.phone || '', receipt_footer: 'Terima kasih telah menggunakan layanan kami.', pickup_grace_days: '30', storage_fee_enabled: '0', storage_fee_daily: '0', storage_fee_max: '0', pickup_policy_version: '2026-12-v1' };
+  for (const [key, value] of Object.entries(branchDefaults)) await run('INSERT OR IGNORE INTO branch_settings(branch_id,key,value) VALUES(?,?,?)', [branch.id, key, value]);
   const baseServices = await all('SELECT name,category,unit,price,duration_days,description,active FROM services WHERE branch_id=1');
   for (const s of baseServices) await run('INSERT INTO services(branch_id,name,category,unit,price,duration_days,description,active,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)', [branch.id, s.name, s.category, s.unit, s.price, s.duration_days, s.description, s.active, now(), now()]);
   const baseInventory = await all('SELECT name,unit,min_stock FROM inventory_items WHERE branch_id=1');
@@ -355,14 +359,21 @@ app.get('/api/orders/:id', auth, asyncRoute(async (req, res) => {
   const branchId = await resolveBranch(req, true);
   const where = branchId ? ' AND o.branch_id=?' : '';
   const args = branchId ? [req.params.id, branchId] : [req.params.id];
-  const order = await get('SELECT o.*,c.name AS customer_name,c.phone AS customer_phone,c.address AS customer_address,b.name AS branch_name,b.code AS branch_code FROM orders o JOIN customers c ON c.id=o.customer_id JOIN branches b ON b.id=o.branch_id WHERE o.id=?' + where, args);
+  const order = await get('SELECT o.*,c.name AS customer_name,c.phone AS customer_phone,c.address AS customer_address,c.whatsapp_opt_in AS customer_whatsapp_opt_in,b.name AS branch_name,b.code AS branch_code FROM orders o JOIN customers c ON c.id=o.customer_id JOIN branches b ON b.id=o.branch_id WHERE o.id=?' + where, args);
   if (!order) return res.status(404).json({ error: 'Pesanan tidak ditemukan pada cakupan cabang aktif.' });
   const [items, payments, history] = await Promise.all([
     all('SELECT * FROM order_items WHERE order_id=?', [order.id]),
     all('SELECT * FROM payments WHERE order_id=? ORDER BY id DESC', [order.id]),
     all('SELECT * FROM status_history WHERE order_id=? ORDER BY id DESC', [order.id])
   ]);
-  res.json({ ...order, items, payments, history });
+  const days_since_ready = order.ready_at ? Math.max(0, Math.floor((Date.now() - new Date(order.ready_at).getTime()) / 86400000)) : null;
+  const settings = await all('SELECT key,value FROM branch_settings WHERE branch_id=? AND key IN (?,?,?,?)', [order.branch_id, 'pickup_grace_days', 'storage_fee_enabled', 'storage_fee_daily', 'storage_fee_max']);
+  const config = Object.fromEntries(settings.map(item => [item.key, item.value]));
+  const grace = Math.max(1, Number(config.pickup_grace_days || 30));
+  const suggested_storage_fee = order.pickup_policy_accepted && config.storage_fee_enabled === '1' && days_since_ready > grace
+    ? Math.min(money(config.storage_fee_max), money(config.storage_fee_daily) * (days_since_ready - grace))
+    : 0;
+  res.json({ ...order, items, payments, history, days_since_ready, grace_days: grace, suggested_storage_fee });
 }));
 app.post('/api/orders', auth, asyncRoute(async (req, res) => {
   const branchId = await resolveBranch(req, false);
@@ -416,8 +427,8 @@ app.patch('/api/orders/:id/status', auth, asyncRoute(async (req, res) => {
   const changedAt = now();
   await run('UPDATE orders SET status=?,ready_at=?,updated_at=? WHERE id=? AND branch_id=?', [next, next === 'siap_diambil' ? changedAt : null, changedAt, order.id, branchId]);
   await run('INSERT INTO status_history(order_id,status,note,changed_by,changed_at) VALUES(?,?,?,?,?)', [order.id, next, req.body.note || '', req.user.id, changedAt]);
-  if (next === 'siap_diambil') await sendOrderWhatsAppEvent(order.id, branchId, 'order_ready');
-  else await sendOrderWhatsAppEvent(order.id, branchId, 'order_status', { status_label: ({diterima:'Diterima',dicuci:'Sedang dicuci',dikeringkan:'Dikeringkan',disetrika:'Disetrika',selesai:'Selesai',dibatalkan:'Dibatalkan'})[next] || next });
+  if (next === 'siap_diambil') await sendOrderWhatsAppEvent(order.id, branchId, 'order_ready_' + changedAt.replace(/\D/g, ''));
+  else await sendOrderWhatsAppEvent(order.id, branchId, 'order_status_' + next, { status_label: ({diterima:'Diterima',dicuci:'Sedang dicuci',dikeringkan:'Dikeringkan',disetrika:'Disetrika',selesai:'Selesai',dibatalkan:'Dibatalkan'})[next] || next });
   res.json(await get('SELECT * FROM orders WHERE id=?', [order.id]));
 }));
 app.post('/api/orders/:id/payments', auth, asyncRoute(async (req, res) => {
@@ -426,12 +437,15 @@ app.post('/api/orders/:id/payments', auth, asyncRoute(async (req, res) => {
   const amount = money(req.body.amount);
   if (!order) return res.status(404).json({ error: 'Pesanan tidak ditemukan.' });
   if (amount <= 0 || amount > order.total - order.paid_amount) return res.status(400).json({ error: 'Nominal melebihi sisa tagihan atau tidak valid.' });
+  let paymentId;
   await run('BEGIN IMMEDIATE');
   try {
-    await run('INSERT INTO payments(order_id,amount,method,reference,paid_at,created_by) VALUES(?,?,?,?,?,?)', [order.id, amount, req.body.method || 'Tunai', req.body.reference || '', now(), req.user.id]);
+    const payment = await run('INSERT INTO payments(order_id,amount,method,reference,paid_at,created_by) VALUES(?,?,?,?,?,?)', [order.id, amount, req.body.method || 'Tunai', req.body.reference || '', now(), req.user.id]);
+    paymentId = payment.id;
     await run('UPDATE orders SET paid_amount=paid_amount+?,updated_at=? WHERE id=?', [amount, now(), order.id]);
     await run('COMMIT');
   } catch (error) { await run('ROLLBACK'); throw error; }
+  await sendOrderWhatsAppEvent(order.id, branchId, 'payment_received_' + paymentId, { amount });
   res.status(201).json(await get('SELECT * FROM orders WHERE id=?', [order.id]));
 }));
 
