@@ -4,7 +4,8 @@ on:
   push:
     branches: ["main"]
     paths:
-      - "public/**", "docs/**"
+      - "public/**"
+      - "docs/**"
       - ".github/workflows/deploy-pages.yml"
   workflow_dispatch:
 
